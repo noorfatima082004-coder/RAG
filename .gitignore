@@ -1,0 +1,12 @@
+.venv/
+node_modules/
+frontend/dist/
+frontend-build-check/
+**/.env
+backend/multibiz.sqlite3
+backend/qdrant_data/
+backend/uploads/
+backend/extracted_images/
+backups/
+__pycache__/
+*.py[cod]
