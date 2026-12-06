@@ -3,9 +3,14 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text, create_engine, inspect, select, text, update
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text, create_engine, delete, func, inspect, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from ..config import BACKEND_ROOT
+
+VECTOR_SIZE = 384
+CHUNK_WRITE_BATCH_SIZE = 128
 
 class Base(DeclarativeBase):
     pass
@@ -32,6 +37,17 @@ class Document(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+class DocumentChunk(Base):
+    __tablename__ = "document_chunks"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # Keep orphaned legacy vectors during migration; retrieval joins only valid ready documents.
+    business_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    category_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(VECTOR_SIZE), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 _engine = None
 _Session = None
@@ -63,10 +79,11 @@ def init_db() -> None:
     with db_engine.connect() as connection:
         connection.execute(text("SELECT 1"))
         present = set(inspect(connection).get_table_names())
-        required = {"businesses", "documents", "alembic_version"}
+        required = {"businesses", "documents", "document_chunks", "alembic_version"}
         missing = required - present
         if missing:
             raise RuntimeError(f"PostgreSQL schema is missing {sorted(missing)}; run alembic upgrade head before starting the API")
+
 def save_business(business_id: str, category_id: str, profile: dict[str, Any]) -> None:
     with tx(business_id) as session:
         business = session.get(Business, business_id)
@@ -108,3 +125,65 @@ def get_ready_document_ids(business_id: str) -> list[str]:
 def archive_other_documents(business_id: str, current_document_id: str) -> None:
     with tx(business_id) as session:
         session.execute(update(Document).where(Document.business_id == business_id, Document.id != current_document_id, Document.status == "ready").values(status="archived", updated_at=datetime.now(timezone.utc)))
+
+def store_document_chunks(business_id: str, chunks: list[dict[str, Any]]) -> int:
+    for start in range(0, len(chunks), CHUNK_WRITE_BATCH_SIZE):
+        batch = chunks[start:start + CHUNK_WRITE_BATCH_SIZE]
+        statement = pg_insert(DocumentChunk).values(batch)
+        statement = statement.on_conflict_do_update(
+            index_elements=[DocumentChunk.id],
+            set_={
+                "business_id": statement.excluded.business_id,
+                "document_id": statement.excluded.document_id,
+                "category_id": statement.excluded.category_id,
+                "payload": statement.excluded.payload,
+                "embedding": statement.excluded.embedding,
+            },
+        )
+        ids = [row["id"] for row in batch]
+        with tx(business_id) as session:
+            session.execute(statement)
+            stored = session.scalar(
+                select(func.count()).select_from(DocumentChunk).where(
+                    DocumentChunk.id.in_(ids),
+                    DocumentChunk.business_id == business_id,
+                )
+            )
+            if stored != len(ids):
+                raise RuntimeError(f"PostgreSQL stored {stored} vectors but {len(ids)} were expected for this batch.")
+    return len(chunks)
+
+def delete_document_chunks(business_id: str, document_id: str) -> None:
+    with tx(business_id) as session:
+        session.execute(
+            delete(DocumentChunk).where(
+                DocumentChunk.business_id == business_id,
+                DocumentChunk.document_id == document_id,
+            )
+        )
+
+def count_document_chunks(business_id: str, document_id: str) -> int:
+    with tx(business_id) as session:
+        return session.scalar(
+            select(func.count()).select_from(DocumentChunk).where(
+                DocumentChunk.business_id == business_id,
+                DocumentChunk.document_id == document_id,
+            )
+        ) or 0
+
+def search_document_chunks(business_id: str, query_vector: list[float], limit: int) -> list[dict[str, Any]]:
+    distance = DocumentChunk.embedding.cosine_distance(query_vector).label("distance")
+    statement = (
+        select(DocumentChunk.payload, distance)
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .where(
+            DocumentChunk.business_id == business_id,
+            Document.business_id == business_id,
+            Document.status == "ready",
+        )
+        .order_by(distance)
+        .limit(limit)
+    )
+    with tx(business_id) as session:
+        rows = session.execute(statement).all()
+    return [{**payload, "score": 1.0 - float(score_distance)} for payload, score_distance in rows]

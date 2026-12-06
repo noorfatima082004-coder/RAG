@@ -4,21 +4,16 @@ import uuid
 from typing import Any
 import httpx
 import numpy as np
-from qdrant_client import QdrantClient, models
 from sentence_transformers import SentenceTransformer
-from ..config import BACKEND_ROOT
-from ..database.db import get_ready_document_ids
+from ..database.db import VECTOR_SIZE, count_document_chunks, delete_document_chunks, get_ready_document_ids, search_document_chunks, store_document_chunks
 
 MODEL_NAME = os.getenv("EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-VECTOR_COLLECTION = os.getenv("VECTOR_COLLECTION", "multibiz_chunks_v2")
-VECTOR_SIZE = 384
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 EMBED_BATCH_SIZE = 16
 NARRATIVE_TOKENS = 110
 NARRATIVE_OVERLAP = 15
 _embedder: SentenceTransformer | None = None
-_client: QdrantClient | None = None
 
 
 def embedder() -> SentenceTransformer:
@@ -39,34 +34,6 @@ def log_embedding_diagnostics(vectors: Any, batch_size: int) -> None:
         MODEL_NAME, values.shape[-1] if values.ndim else 0, tuple(values.shape),
         bool(np.isfinite(values).all()), float(norms.mean()) if norms.size else 0.0, batch_size,
     )
-
-
-def client() -> QdrantClient:
-    global _client
-    if _client is None:
-        url, key = os.getenv("QDRANT_URL"), os.getenv("QDRANT_API_KEY")
-        if not url or not key:
-            raise RuntimeError("QDRANT_URL and QDRANT_API_KEY must be configured in backend/.env")
-        _client = QdrantClient(url=url, api_key=key, check_compatibility=False, timeout=30)
-    return _client
-
-
-def ensure_collection() -> None:
-    qdrant = client()
-    if qdrant.collection_exists(VECTOR_COLLECTION):
-        info = qdrant.get_collection(VECTOR_COLLECTION)
-        vectors = info.config.params.vectors
-        if isinstance(vectors, dict):
-            raise RuntimeError("Named Qdrant vectors are not supported by this MVP collection.")
-        if vectors.size != VECTOR_SIZE or vectors.distance != models.Distance.COSINE:
-            raise RuntimeError(f"Existing {VECTOR_COLLECTION} must use {VECTOR_SIZE} dimensions and cosine distance; refusing to alter it.")
-    else:
-        qdrant.create_collection(collection_name=VECTOR_COLLECTION, vectors_config=models.VectorParams(size=VECTOR_SIZE, distance=models.Distance.COSINE))
-    info = qdrant.get_collection(VECTOR_COLLECTION)
-    indexed = set(info.payload_schema or {})
-    for field in ("business_id", "document_id", "category_id"):
-        if field not in indexed:
-            qdrant.create_payload_index(collection_name=VECTOR_COLLECTION, field_name=field, field_schema=models.PayloadSchemaType.KEYWORD, wait=True)
 
 
 def _token_offsets(text: str) -> tuple[Any, list[tuple[int, int]]]:
@@ -139,42 +106,37 @@ def index_business(business_id: str, document_id: str, category_id: str, chunks:
     prepared = split_chunks(chunks)
     if not prepared:
         raise ValueError("No searchable text was extracted. The file may be image-only or empty.")
-    ensure_collection()
     vectors = embedder().encode([item["text"] for item in prepared], batch_size=EMBED_BATCH_SIZE, normalize_embeddings=True, show_progress_bar=False)
     log_embedding_diagnostics(vectors, batch_size=EMBED_BATCH_SIZE)
-    points = []
+    records = []
     for index, (item, vector) in enumerate(zip(prepared, vectors.tolist(), strict=True)):
         payload = {**item, "business_id": business_id, "category_id": category_id, "document_id": document_id, "original_text": item["text"]}
-        points.append(models.PointStruct(id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"multibiz:{document_id}:{index}")), vector=vector, payload=payload))
-    qdrant = client()
-    qdrant.upload_points(collection_name=VECTOR_COLLECTION, points=points, wait=True)
-    count_filter = models.Filter(must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id)), models.FieldCondition(key="business_id", match=models.MatchValue(value=business_id))])
-    count = qdrant.count(collection_name=VECTOR_COLLECTION, count_filter=count_filter, exact=True).count
-    if count != len(points):
-        raise RuntimeError(f"Qdrant indexed {count} points but {len(points)} were expected.")
+        records.append({
+            "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"multibiz:{document_id}:{index}")),
+            "business_id": business_id,
+            "document_id": document_id,
+            "category_id": category_id,
+            "payload": payload,
+            "embedding": vector,
+        })
+    store_document_chunks(business_id, records)
+    count = count_document_chunks(business_id, document_id)
+    if count != len(records):
+        raise RuntimeError(f"PostgreSQL stored {count} vectors but {len(records)} were expected.")
     return count
 
 
-def discard_document_points(document_id: str, business_id: str) -> None:
-    qdrant = client()
-    if not qdrant.collection_exists(VECTOR_COLLECTION):
-        return
-    qdrant.delete(collection_name=VECTOR_COLLECTION, points_selector=models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id)), models.FieldCondition(key="business_id", match=models.MatchValue(value=business_id))])), wait=True)
+def discard_document_chunks(document_id: str, business_id: str) -> None:
+    delete_document_chunks(business_id, document_id)
 
 
 def retrieve(business_id: str, query: str, limit: int = 5) -> list[dict[str, Any]]:
-    ready_ids = get_ready_document_ids(business_id)
-    qdrant = client()
-    if not ready_ids or not qdrant.collection_exists(VECTOR_COLLECTION):
+    if not get_ready_document_ids(business_id):
         return []
     vector = embedder().encode(query, normalize_embeddings=True)
     log_embedding_diagnostics(vector, batch_size=1)
-    query_filter = models.Filter(must=[
-        models.FieldCondition(key="business_id", match=models.MatchValue(value=business_id)),
-        models.FieldCondition(key="document_id", match=models.MatchAny(any=ready_ids)),
-    ])
-    hits = qdrant.query_points(collection_name=VECTOR_COLLECTION, query=vector.tolist(), query_filter=query_filter, limit=limit, with_payload=True).points
-    return [{**hit.payload, "score": hit.score} for hit in hits if hit.score >= 0.22]
+    matches = search_document_chunks(business_id, vector.tolist(), limit)
+    return [match for match in matches if match["score"] >= 0.22]
 
 
 async def answer(query: str, evidence: list[dict[str, Any]], clinic: bool) -> str:

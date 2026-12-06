@@ -8,7 +8,7 @@ from ..category_config import CATEGORIES, get_form
 from ..database.db import archive_other_documents, create_document, get_business, get_document, get_ready_document_ids, save_business, update_document
 from ..models.schemas import BusinessProfile, QueryRequest
 from ..services.extractor import extract, profile_chunks
-from ..rag.engine import answer, discard_document_points, index_business, retrieve
+from ..rag.engine import answer, discard_document_chunks, index_business, retrieve
 from ..config import BACKEND_ROOT
 
 router = APIRouter()
@@ -81,7 +81,7 @@ async def upload_document(business_id: UUID = Form(...), file: UploadFile = File
         update_document(document_id, business_id, "ready", chunk_count=count, **stats)
     except Exception as exc:
         try:
-            discard_document_points(document_id, business_id)
+            discard_document_chunks(document_id, business_id)
         except Exception:
             logger.exception("Could not clean up partial vectors for document %s", document_id)
         update_document(document_id, business_id, "error", error=str(exc)[:2000])
